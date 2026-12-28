@@ -138,7 +138,7 @@ pub const Dir = struct {
         global.last_error = d.path();
     }
 
-    fn path(d: *Dir) [:0]u8 {
+    pub fn path(d: *Dir) [:0]u8 {
         var components: std.ArrayList([]const u8) = .empty;
         defer components.deinit(main.allocator);
         var it: ?*Dir = d;
@@ -344,6 +344,9 @@ fn drawConsole() void {
 }
 
 
+pub var can_skip = false;
+pub var skip_requested = false;
+
 fn drawProgress() void {
     const st = struct { var animation_pos: usize = 0; };
 
@@ -408,6 +411,10 @@ fn drawProgress() void {
         ui.addch('q');
         ui.style(.default);
         ui.addstr(" to abort");
+        if (can_skip and width >= 54) {
+            box.move(6 + numthreads, width - 33);
+            ui.addstr("s: skip...");
+        }
     }
 
     if (main.config.update_delay < std.time.ns_per_s and width > 40) {
@@ -483,6 +490,9 @@ pub fn keyInput(ch: i32) void {
         .hlcnt => {},
         .running => {
             switch (ch) {
+                's' => if (can_skip and !global.need_confirm_quit) {
+                    skip_requested = true;
+                },
                 'q' => {
                     if (main.config.confirm_quit) global.need_confirm_quit = !global.need_confirm_quit
                    else ui.quit();

@@ -336,6 +336,118 @@ const Thread = struct {
             t.stack.append(main.allocator, ndir) catch unreachable;
     }
 
+    const Sample = struct {
+        count: u64 = 0,
+        blocks: u128 = 0,
+        bytes: u128 = 0,
+
+        fn add(s: *Sample, e: *model.Entry) void {
+            s.count += 1;
+            s.blocks += e.pack.blocks;
+            s.bytes += e.size;
+        }
+
+        fn project(s: Sample, n: u64, e: *model.Entry) model.Coverage {
+            if (n == 0) return .complete;
+            if (s.count < 2) return .partial;
+            e.pack.blocks +|= util.castClamp(model.Blocks, s.blocks *| n / s.count);
+            e.size +|= util.castClamp(u64, s.bytes *| n / s.count);
+            return .estimated;
+        }
+    };
+
+    fn finishEstimate(e: *model.Entry, dirs: Sample, blocks: model.Blocks, bytes: u64) void {
+        // Children are accumulated separately until mem_sink.final().
+        const mean_blocks: model.Blocks = @intCast(dirs.blocks / dirs.count);
+        const mean_bytes: u64 = @intCast(dirs.bytes / dirs.count);
+        e.pack.blocks = @max(e.pack.blocks, mean_blocks -| blocks);
+        e.size = @max(e.size, mean_bytes -| bytes);
+    }
+
+    fn chooseLevel(t: *Thread) ?usize {
+        const stack = t.stack.items;
+        var level = stack.len - 1;
+        while (true) {
+            _ = c.erase();
+            const width = ui.cols -| 4;
+            const box = ui.Box.create(7, width, "Skip and estimate");
+            const path = stack[level].sink.path();
+            defer main.allocator.free(path);
+            box.move(2, 2);
+            ui.addstr(ui.shorten(ui.toUtf8(path), width -| 4));
+            box.move(3, 2);
+            ui.addstr("Level ");
+            ui.addnum(.default, level + 1);
+            ui.addstr(" / ");
+            ui.addnum(.default, stack.len);
+            box.move(5, 2);
+            ui.addstr("Up/down: level   Enter: skip   Esc: cancel");
+            _ = c.refresh();
+            switch (ui.getch(true)) {
+                'k', c.KEY_UP => level -|= 1,
+                'j', c.KEY_DOWN => level = @min(level + 1, stack.len - 1),
+                10, 13, c.KEY_ENTER => return level,
+                27, 'q' => return null,
+                else => {},
+            }
+        }
+    }
+
+    // Only single-threaded initial scans have a complete DFS stack and
+    // finalized siblings. Never synthesize entries for unseen names.
+    fn skip(t: *Thread, level: usize) void {
+        const stack = t.stack.items;
+        const d = stack[level];
+        const dir = d.sink.out.mem.dir;
+        const active = if (level + 1 < stack.len) stack[level + 1].sink.out.mem.dir else null;
+        var dirs = Sample{};
+        var files = Sample{};
+        var it = dir.sub.ptr;
+        while (it) |e| : (it = e.next.ptr) {
+            if (e.dir()) |child| {
+                if (child != active and !e.hasErr() and child.coverage() == .complete) dirs.add(e);
+            } else if (e.pack.etype == .reg) files.add(e);
+        }
+
+        var nd: u64 = 0;
+        var nf: u64 = 0;
+        while (d.it.next(main.io) catch blk: {
+            d.sink.setReadError(t.sink);
+            dir.pack.own = .partial;
+            break :blk null;
+        }) |e| {
+            if (e.name.len >= t.namebuf.len) {
+                dir.pack.own = .partial;
+                continue;
+            }
+            @memcpy(t.namebuf[0..e.name.len], e.name);
+            t.namebuf[e.name.len] = 0;
+            const excluded = d.pat.match(t.namebuf[0..e.name.len :0]);
+            if (excluded == false or (excluded == true and e.kind == .directory)) continue;
+            switch (e.kind) {
+                .directory => nd += 1,
+                .file => nf += 1,
+                else => dir.pack.own = .partial,
+            }
+        }
+        dir.pack.own = dir.pack.own.merge(dirs.project(nd, &dir.entry)).merge(files.project(nf, &dir.entry));
+
+        t.sink.setDir(null);
+        while (t.stack.items.len > level + 1) {
+            const sub = t.stack.pop().?;
+            const m = &sub.sink.out.mem;
+            m.dir.pack.own = .partial;
+            if (m.dir == active and dirs.count >= 2) {
+                // Account for the unfinished sibling once, keeping measured
+                // totals if they already exceed the sample mean.
+                finishEstimate(&m.dir.entry, dirs, m.blocks, m.bytes);
+                m.dir.pack.own = .projected_tree;
+            }
+            sub.destroy(t);
+        }
+        t.stack.pop().?.destroy(t);
+    }
+
     fn run(t: *Thread) void {
         defer t.stack.deinit(main.allocator);
         while (t.state.waitPop()) |dir| {
@@ -345,7 +457,18 @@ const Thread = struct {
                 const d = t.stack.items[t.stack.items.len - 1];
 
                 t.sink.setDir(d.sink);
-                if (t.thread_num == 0) main.handleEvent(false, false);
+                if (t.thread_num == 0) {
+                    main.handleEvent(false, false);
+                    if (sink.skip_requested) {
+                        sink.skip_requested = false;
+                        if (t.chooseLevel()) |level| t.skip(level);
+                        if (t.stack.items.len != 0) {
+                            t.sink.setDir(t.stack.items[t.stack.items.len - 1].sink);
+                            main.handleEvent(false, true);
+                        }
+                        continue;
+                    }
+                }
 
                 const entry = d.it.next(main.io) catch blk: {
                     d.sink.setReadError(t.sink);
@@ -377,6 +500,8 @@ pub fn scan(path: [:0]const u8) !void {
 
     const root = sink.createRoot(path, &stat);
     const dir = Dir.create(fd, stat.dev, exclude.getPatterns(path), root);
+    sink.can_skip = main.state == .scan and main.config.threads == 1 and root.out == .mem;
+    defer sink.can_skip = false;
     _ = state.tryPush(dir);
 
     for (sink_threads, state.threads, 0..) |*s, *t, n|
@@ -390,4 +515,32 @@ pub fn scan(path: [:0]const u8) !void {
     }
     state.threads[0].run();
     for (state.threads[1..]) |*t| t.thread.await(main.io);
+}
+
+test "skip: add only the unvisited entries to measured totals" {
+    var entry = model.Entry{ .pack = .{ .etype = .dir, .isext = false, .blocks = 8 }, .size = 120 };
+    var sample = Thread.Sample{};
+    try std.testing.expectEqual(model.Coverage.complete, sample.project(0, &entry));
+    sample.add(&entry);
+    try std.testing.expectEqual(model.Coverage.partial, sample.project(3, &entry));
+    try std.testing.expectEqual(120, entry.size);
+    sample.add(&entry);
+    try std.testing.expectEqual(model.Coverage.estimated, sample.project(3, &entry));
+    try std.testing.expectEqual(480, entry.size);
+    try std.testing.expectEqual(32, entry.pack.blocks);
+    _ = sample.project(std.math.maxInt(u64), &entry);
+    try std.testing.expectEqual(std.math.maxInt(u64), entry.size);
+    try std.testing.expectEqual(std.math.maxInt(model.Blocks), entry.pack.blocks);
+}
+
+test "skip: an incomplete sibling takes precedence over an estimate" {
+    try std.testing.expectEqual(model.Coverage.partial, model.Coverage.estimated.merge(.partial));
+    try std.testing.expectEqual(model.Coverage.estimated, model.Coverage.complete.merge(.estimated));
+}
+
+test "skip: retain larger measurements and avoid double counting descendants" {
+    var entry = model.Entry{ .pack = .{ .etype = .dir, .isext = false, .blocks = 8 }, .size = 120 };
+    Thread.finishEstimate(&entry, .{ .count = 2, .blocks = 40, .bytes = 200 }, 4, 30);
+    try std.testing.expectEqual(16, entry.pack.blocks);
+    try std.testing.expectEqual(120, entry.size);
 }

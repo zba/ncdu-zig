@@ -144,7 +144,7 @@ pub const Entry = extern struct {
         allocator.free(ptr[0..size]);
     }
 
-    fn hasErr(self: *Self) bool {
+    pub fn hasErr(self: *Self) bool {
         return
             if(self.dir()) |d| d.pack.err or d.pack.suberr
             else self.pack.etype == .err;
@@ -165,6 +165,8 @@ pub const Entry = extern struct {
             d.items = 0;
             d.pack.err = false;
             d.pack.suberr = false;
+            d.pack.own = .complete;
+            d.pack.children = .complete;
             var it = d.sub.ptr;
             while (it) |e| : (it = e.next.ptr) e.zeroStatsRec();
         }
@@ -187,7 +189,15 @@ pub const Entry = extern struct {
     }
 };
 
-const DevId = u30; // Can be reduced to make room for more flags in Dir.Packed.
+pub const Coverage = enum(u2) {
+    complete, estimated, partial, projected_tree,
+
+    pub fn merge(a: Coverage, b: Coverage) Coverage {
+        return @enumFromInt(@max(@intFromEnum(a), @intFromEnum(b)));
+    }
+};
+
+const DevId = u26; // Can be reduced to make room for more flags in Dir.Packed.
 
 pub const Dir = extern struct {
     entry: Entry,
@@ -213,6 +223,8 @@ pub const Dir = extern struct {
     pub const Packed = packed struct(u32) {
         // Indexes into the global 'devices.list' array
         dev: DevId = 0,
+        own: Coverage = .complete,
+        children: Coverage = .complete,
         err: bool = false,
         suberr: bool = false,
     };
@@ -236,16 +248,19 @@ pub const Dir = extern struct {
         }
     }
 
-    // Only updates the suberr of this Dir, assumes child dirs have already
-    // been updated and does not propagate to parents.
+    pub fn coverage(self: *const Dir) Coverage {
+        if (self.pack.own == .projected_tree) return .estimated;
+        return self.pack.own.merge(self.pack.children);
+    }
+
+    // Recompute flags after a refresh, starting with the deepest directory.
     pub fn updateSubErr(self: *@This()) void {
         self.pack.suberr = false;
+        self.pack.children = .complete;
         var sub = self.sub.ptr;
         while (sub) |e| : (sub = e.next.ptr) {
-            if (e.hasErr()) {
-                self.pack.suberr = true;
-                break;
-            }
+            if (e.hasErr()) self.pack.suberr = true;
+            if (e.dir()) |d| self.pack.children = self.pack.children.merge(d.coverage());
         }
     }
 };

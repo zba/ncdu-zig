@@ -449,6 +449,24 @@ Example configuration file:
 .Ed
 .
 .Sh KEYS
+During the initial single-threaded interactive filesystem scan, press
+.Sy s
+to pause and select a directory on the current path with up/down or k/j.
+Press Escape to resume or Enter to skip the remaining subtree.
+The scanner reads the remaining names at the selected level without descending.
+It estimates regular files and directories separately from the mean of at
+least two completed siblings of the same type.
+For an unfinished child the estimate never reduces the measured size.
+.Pp
+A tilde marks estimated sizes, including ancestor totals.
+A question mark indicates insufficient data or unclassified entries.
+Item counts cover only visited entries.
+Directory order, hard links, mount points and exclusions can bias estimates.
+Only scanned entries are listed. Enter the skipped directory and press
+.Sy r
+to rescan it fully.
+.Pp
+While browsing:
 .Bl -tag -width Ds
 .It ?
 Open help + keys + about screen

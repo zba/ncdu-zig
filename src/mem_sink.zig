@@ -49,6 +49,7 @@ pub const Dir = struct {
     items: u32 = 0,
     mtime: u64 = 0,
     suberr: bool = false,
+    coverage: model.Coverage = .complete,
     lock: std.Io.Mutex = .init,
 
     const Map = std.HashMap(*model.Entry, void, HashContext, 80);
@@ -154,6 +155,7 @@ pub const Dir = struct {
         self.dir.entry.pack.blocks +|= self.blocks;
         self.dir.entry.size +|= self.bytes;
         self.dir.items +|= self.items;
+        self.dir.pack.children = self.coverage;
         if (self.suberr) self.dir.pack.suberr = true;
         if (self.dir.entry.ext()) |e| {
             if (self.mtime > e.mtime) e.mtime = self.mtime;
@@ -163,6 +165,7 @@ pub const Dir = struct {
         if (parent) |p| {
             p.lock.lockUncancelable(main.io);
             defer p.lock.unlock(main.io);
+            p.coverage = p.coverage.merge(self.dir.coverage());
             p.blocks +|= self.dir.entry.pack.blocks - self.own_blocks;
             p.bytes +|= self.dir.entry.size - self.own_bytes;
             p.items +|= self.dir.items;

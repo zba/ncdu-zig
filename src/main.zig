@@ -688,6 +688,7 @@ pub fn handleEvent(block: bool, force_draw: bool) void {
             .delete => delete.keyInput(ch),
             .shell => unreachable,
         }
+        if (sink.skip_requested) return;
         firstblock = false;
     }
 }

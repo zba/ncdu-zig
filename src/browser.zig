@@ -247,6 +247,8 @@ const Row = struct {
         const ch: u7 = switch (item.pack.etype) {
             .dir => if (item.dir().?.pack.err) '!'
                     else if (item.dir().?.pack.suberr) '.'
+                    else if (item.dir().?.coverage() == .estimated) '~'
+                    else if (item.dir().?.coverage() == .partial) '?'
                     else if (item.dir().?.sub.isNull()) 'e'
                     else return,
             .link => 'H',
@@ -576,8 +578,17 @@ const info = struct {
         }
 
         // Disk usage & Apparent size
-        drawSize(box, row, "   Disk usage: ", util.blocksToSize(e.pack.blocks), if (e.dir()) |d| util.blocksToSize(d.shared_blocks) else 0);
-        drawSize(box, row, "Apparent size: ", e.size, if (e.dir()) |d| d.shared_size else 0);
+        const coverage = if (e.dir()) |d| d.coverage() else model.Coverage.complete;
+        drawSize(box, row, switch (coverage) {
+            .complete => "   Disk usage: ",
+            .estimated, .projected_tree => " ~ Disk usage: ",
+            .partial => " ? Disk usage: ",
+        }, util.blocksToSize(e.pack.blocks), if (e.dir()) |d| util.blocksToSize(d.shared_blocks) else 0);
+        drawSize(box, row, switch (coverage) {
+            .complete => "Apparent size: ",
+            .estimated, .projected_tree => "~ Apparent sz: ",
+            .partial => "? Apparent sz: ",
+        }, e.size, if (e.dir()) |d| d.shared_size else 0);
 
         // Number of items
         if (e.dir()) |d| {
@@ -707,6 +718,8 @@ const help = struct {
         ">", "Directory was on another filesystem",
         "@", "This is not a file nor a dir (symlink, socket, ...)",
         "^", "Excluded Linux pseudo-filesystem",
+        "~", "Estimated size (r to rescan current directory)",
+        "?", "Incomplete scan; some sizes unknown",
         "H", "Same file was already counted (hard link)",
     };
 
@@ -779,12 +792,12 @@ const help = struct {
     }
 
     fn draw() void {
-        const box = ui.Box.create(15, 60, "ncdu help");
+        const box = ui.Box.create(17, 60, "ncdu help");
         box.tab(30, tab == .keys, 1, "Keys");
         box.tab(39, tab == .flags, 2, "Format");
         box.tab(50, tab == .about, 3, "About");
 
-        box.move(13, 42);
+        box.move(15, 42);
         ui.addstr("Press ");
         ui.style(.key);
         ui.addch('q');
@@ -879,14 +892,22 @@ pub fn draw() void {
     } else {
         ui.addch(if (main.config.show_blocks) '*' else ' ');
         ui.style(if (main.config.show_blocks) .bold_hd else .hd);
-        ui.addstr("Total disk usage: ");
+        ui.addstr(switch (dir_parent.coverage()) {
+            .complete => "Total disk usage: ",
+            .estimated, .projected_tree => "~ Disk usage: ",
+            .partial => "? Disk usage: ",
+        });
         ui.addsize(.hd, util.blocksToSize(dir_parent.entry.pack.blocks));
         ui.style(if (main.config.show_blocks) .hd else .bold_hd);
         ui.addstr("  ");
         ui.addch(if (main.config.show_blocks) ' ' else '*');
-        ui.addstr("Apparent size: ");
+        ui.addstr(switch (dir_parent.coverage()) {
+            .complete => "Apparent size: ",
+            .estimated, .projected_tree => "~ Apparent size: ",
+            .partial => "? Apparent size: ",
+        });
         ui.addsize(.hd, dir_parent.entry.size);
-        ui.addstr("   Items: ");
+        ui.addstr(if (dir_parent.coverage() == .complete) "   Items: " else "   Seen: ");
         ui.addnum(.hd, dir_parent.items);
     }
 
